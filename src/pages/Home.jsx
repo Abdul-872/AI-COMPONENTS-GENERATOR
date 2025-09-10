@@ -8,7 +8,7 @@ import { IoCloseSharp, IoCopy } from 'react-icons/io5';
 import { PiExportBold } from 'react-icons/pi';
 import { ImNewTab } from 'react-icons/im';
 import { FiRefreshCcw } from 'react-icons/fi';
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenerativeAI } from "@google/generative-ai";
 import { ClipLoader } from 'react-spinners';
 import { toast } from 'react-toastify';
 
@@ -31,6 +31,8 @@ const Home = () => {
   const [loading, setLoading] = useState(false);
   const [isNewTabOpen, setIsNewTabOpen] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [lastRequestTime, setLastRequestTime] = useState(0);
+  const [rateLimitHit, setRateLimitHit] = useState(false);
 
   // ✅ Extract code safely
   function extractCode(response) {
@@ -38,20 +40,93 @@ const Home = () => {
     return match ? match[1].trim() : response.trim();
   }
 
-  // ⚠️ API Key (you said you want it inside the file)
-  const ai = new GoogleGenAI({
-    apiKey: "YOUR_API_KEY"
-  });
+  // ✅ API Key handling - get the key safely
+  const getApiKey = () => {
+    // First try environment variable
+    const envApiKey = import.meta.env.VITE_GEMINI_API_KEY;
+    // Fallback to hardcoded key
+    const fallbackApiKey = "AIzaSyDhGpMj0fCEyCw2tvY6-BB3Ey3wY7cSUvM";
+    
+    console.log('Environment variables:', import.meta.env);
+    console.log('Environment API Key:', envApiKey ? `Found (${envApiKey.slice(0, 10)}...)` : 'Not found');
+    
+    const apiKey = envApiKey || fallbackApiKey;
+    console.log('Final API Key:', apiKey ? `Using (${apiKey.slice(0, 10)}...)` : 'Missing');
+    
+    return apiKey;
+  };
 
-  // ✅ Generate code
+  // ✅ Helper function to wait/delay
+  const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+  // ✅ Check rate limiting
+  const checkRateLimit = () => {
+    const now = Date.now();
+    const timeSinceLastRequest = now - lastRequestTime;
+    const minInterval = 6000; // 6 seconds between requests (10 requests per minute = 6 seconds apart)
+    
+    if (timeSinceLastRequest < minInterval) {
+      const waitTime = Math.ceil((minInterval - timeSinceLastRequest) / 1000);
+      toast.warning(`Please wait ${waitTime} seconds before making another request to avoid rate limits.`);
+      return false;
+    }
+    return true;
+  };
+
+  // ✅ Generate code with rate limiting and retry
   async function getResponse() {
     if (!prompt.trim()) return toast.error("Please describe your component first");
+    
+    // Check rate limiting
+    if (!checkRateLimit()) {
+      return;
+    }
 
     try {
       setLoading(true);
-      const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: `
+      setRateLimitHit(false);
+      setLastRequestTime(Date.now());
+      
+      const apiKey = getApiKey();
+      if (!apiKey) {
+        toast.error("API key is missing. Please check your configuration.");
+        setLoading(false);
+        return;
+      }
+      
+      // Create GoogleGenerativeAI instance
+      console.log('Attempting to create GoogleGenerativeAI with key:', apiKey.slice(0, 10) + '...');
+      const genAI = new GoogleGenerativeAI(apiKey);
+      
+      // Try multiple models in order of preference (best rate limits first)
+      const modelOptions = [
+        { name: "gemini-2.5-flash", limits: "10 RPM, 250 RPD" },
+        { name: "gemini-2.5-flash-lite", limits: "15 RPM, 1000 RPD" },
+        { name: "gemini-1.5-flash", limits: "15 RPM, 50 RPD" },
+        { name: "gemini-1.5-pro", limits: "15 RPM, 50 RPD" }
+      ];
+      
+      let model = null;
+      let selectedModel = null;
+      
+      for (const modelOption of modelOptions) {
+        try {
+          console.log(`Trying model: ${modelOption.name} (${modelOption.limits})`);
+          model = genAI.getGenerativeModel({ model: modelOption.name });
+          selectedModel = modelOption;
+          console.log(`Successfully created model: ${modelOption.name}`);
+          break;
+        } catch (error) {
+          console.log(`Model ${modelOption.name} failed during creation:`, error.message);
+          continue;
+        }
+      }
+      
+      if (!model) {
+        throw new Error("No available model could be created");
+      }
+      
+      const prompt_text = `
      You are an experienced programmer with expertise in web development and UI/UX design. You create modern, animated, and fully responsive UI components. You are highly skilled in HTML, CSS, Tailwind CSS, Bootstrap, JavaScript, React, Next.js, Vue.js, Angular, and more.
 
 Now, generate a UI component for: ${prompt}  
@@ -65,14 +140,104 @@ Requirements:
 - Return ONLY the code, formatted properly in **Markdown fenced code blocks**.  
 - Do NOT include explanations, text, comments, or anything else besides the code.  
 - And give the whole code in a single HTML file.
-      `,
-      });
+      `;
+      
+      // Attempt generation with retry logic and model fallback
+      let result = null;
+      let attempts = 0;
+      const maxAttempts = 3;
+      
+      for (let modelIndex = 0; modelIndex < modelOptions.length; modelIndex++) {
+        const currentModel = modelOptions[modelIndex];
+        attempts = 0;
+        
+        while (attempts < maxAttempts) {
+          try {
+            console.log(`Attempt ${attempts + 1}/${maxAttempts} with ${currentModel.name}`);
+            
+            // Create fresh model instance for this attempt
+            const attemptModel = genAI.getGenerativeModel({ model: currentModel.name });
+            result = await attemptModel.generateContent(prompt_text);
+            
+            console.log(`Success with ${currentModel.name} on attempt ${attempts + 1}`);
+            toast.success(`Generated with ${currentModel.name}`, { autoClose: 2000 });
+            break; // Success - exit retry loop
+            
+          } catch (error) {
+            attempts++;
+            console.log(`${currentModel.name} attempt ${attempts} failed:`, error.message);
+            
+            if (error.message.includes('503') || error.message.includes('overloaded')) {
+              if (attempts < maxAttempts) {
+                const retryDelay = Math.pow(2, attempts) * 1000; // Exponential backoff: 2s, 4s, 8s
+                console.log(`Model overloaded, retrying in ${retryDelay/1000} seconds...`);
+                toast.info(`${currentModel.name} overloaded, retrying in ${retryDelay/1000}s...`, { autoClose: retryDelay });
+                await delay(retryDelay);
+              } else {
+                console.log(`${currentModel.name} failed after ${maxAttempts} attempts, trying next model...`);
+                break; // Try next model
+              }
+            } else {
+              // Non-overload error, try next model immediately
+              console.log(`${currentModel.name} failed with non-overload error, trying next model...`);
+              break;
+            }
+          }
+        }
+        
+        if (result) break; // Success - exit model loop
+      }
+      
+      if (!result) {
+        throw new Error("All models failed after multiple attempts");
+      }
+      
+      const response = await result.response;
+      const text = response.text();
 
-      setCode(extractCode(response.text));
+      setCode(extractCode(text));
       setOutputScreen(true);
     } catch (error) {
-      console.error(error);
-      toast.error("Something went wrong while generating code");
+      console.error('Full error:', error);
+      
+      if (error.message.includes('429') || error.message.includes('quota') || error.message.includes('rate limit')) {
+        setRateLimitHit(true);
+        const retryDelay = error.message.match(/retryDelay.*?(\d+)s/) ? parseInt(error.message.match(/retryDelay.*?(\d+)s/)[1]) : 60;
+        toast.error(
+          <div>
+            <strong>Rate limit exceeded!</strong><br/>
+            <small>Free tier limits: 10 requests/minute, 250 requests/day</small><br/>
+            <small>Please wait {retryDelay} seconds before trying again.</small><br/>
+            <small>💡 Tip: Upgrade to paid tier for higher limits!</small>
+          </div>, 
+          { autoClose: 10000 }
+        );
+      } else if (error.message.includes('503') || error.message.includes('overloaded')) {
+        toast.error(
+          <div>
+            <strong>All models are currently overloaded</strong><br/>
+            <small>This happens during peak usage times on the free tier.</small><br/>
+            <small>🔄 We tried multiple models with automatic retries.</small><br/>
+            <small>💡 Try again in a few minutes or upgrade to paid tier for better availability!</small>
+          </div>, 
+          { autoClose: 12000 }
+        );
+      } else if (error.message.includes('404') || error.message.includes('not found')) {
+        toast.error("Model not available. Tried multiple fallback models.");
+      } else if (error.message.includes('API key')) {
+        toast.error("API key issue. Please check your configuration.");
+      } else if (error.message.includes('All models failed')) {
+        toast.error(
+          <div>
+            <strong>All available models failed</strong><br/>
+            <small>This could be due to high demand or temporary service issues.</small><br/>
+            <small>Please try again in a few minutes.</small>
+          </div>, 
+          { autoClose: 10000 }
+        );
+      } else {
+        toast.error(`Error generating code: ${error.message || 'Unknown error'}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -160,14 +325,29 @@ Requirements:
             placeholder="Describe your component in detail and AI will generate it..."
           ></textarea>
 
+          {/* Rate Limit Info */}
+          <div className="mt-4 p-3 bg-blue-900/20 border border-blue-600/30 rounded-lg">
+            <p className="text-blue-400 text-xs font-semibold mb-1">🤖 Smart Model Selection</p>
+            <p className="text-blue-300/80 text-xs">
+              Auto-tries: 2.5 Flash → 2.5 Flash-Lite → 1.5 Flash → 1.5 Pro<br/>
+              <span className="text-green-300">🔄 Automatic retries with exponential backoff</span><br/>
+              <span className="text-yellow-300">⚡ Wait 6+ seconds between requests for best results</span>
+            </p>
+          </div>
+
           <div className="flex items-center justify-between mt-3">
             <p className='text-gray-400 text-sm'>Click on generate button to get your code</p>
             <button
               onClick={getResponse}
-              className="flex items-center p-3 rounded-lg border-0 bg-gradient-to-r from-purple-400 to-purple-600 px-5 gap-2 transition-all hover:opacity-80 hover:scale-105 active:scale-95"
+              disabled={loading || rateLimitHit}
+              className={`flex items-center p-3 rounded-lg border-0 px-5 gap-2 transition-all ${
+                loading || rateLimitHit 
+                  ? 'bg-gray-600 cursor-not-allowed' 
+                  : 'bg-gradient-to-r from-purple-400 to-purple-600 hover:opacity-80 hover:scale-105 active:scale-95'
+              }`}
             >
               {loading ? <ClipLoader color='white' size={18} /> : <BsStars />}
-              Generate
+              {rateLimitHit ? 'Rate Limited' : loading ? 'Generating...' : 'Generate'}
             </button>
           </div>
         </div>
